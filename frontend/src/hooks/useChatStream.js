@@ -11,7 +11,10 @@ function getStorageKey(username) {
 function loadSavedMessages(username) {
   try {
     const raw = localStorage.getItem(getStorageKey(username));
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (Array.isArray(saved)) return saved;
+    }
   } catch { /* ignore corrupt data */ }
   return [];
 }
@@ -20,11 +23,6 @@ export const useChatStream = (username) => {
   const [messages, setMessages] = useState(() => loadSavedMessages(username));
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-
-  // Reload messages when username changes
-  useEffect(() => {
-    setMessages(loadSavedMessages(username));
-  }, [username]);
 
   // Persist messages to localStorage on every change (keyed by username)
   useEffect(() => {
@@ -35,10 +33,14 @@ export const useChatStream = (username) => {
   
   // Abort controller reference to cancel streams
   const abortControllerRef = useRef(null);
+  useEffect(() => () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  }, []);
 
   const handleFeedback = async (messageIndex, rating) => {
     const msg = messages[messageIndex];
-    if (msg.feedbackGiven) return;
+    if (!msg || msg.feedbackGiven) return;
 
     setMessages(prev => {
       const updated = [...prev];
@@ -84,14 +86,15 @@ export const useChatStream = (username) => {
   const handleSubmit = async (e, forcedInput = null) => {
     if (e && e.preventDefault) e.preventDefault();
     const queryToUse = forcedInput || input;
-    if (!queryToUse.trim() || isLoading) return;
+    if (!queryToUse.trim() || queryToUse.length > 2000 || abortControllerRef.current) return;
 
     setInput('');
     setMessages(prev => [...prev, { role: 'user', content: queryToUse }]);
     setIsLoading(true);
 
     // Set up new abort controller for this request
-    abortControllerRef.current = new AbortController();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       const history = [];
@@ -105,8 +108,8 @@ export const useChatStream = (username) => {
       const response = await fetch(`${API_BASE}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: queryToUse, history }),
-        signal: abortControllerRef.current.signal
+        body: JSON.stringify({ query: queryToUse, history: history.slice(-4).map(pair => pair.map(text => text.slice(0, 12000))) }),
+        signal: controller.signal
       });
 
       if (!response.ok) {
@@ -114,6 +117,7 @@ export const useChatStream = (username) => {
         throw new Error(errData.detail || 'Network response was not ok');
       }
 
+      if (controller.signal.aborted) return;
       setMessages(prev => [...prev, { 
         role: 'bot', 
         content: '', 
@@ -133,6 +137,7 @@ export const useChatStream = (username) => {
 
       while (!done) {
         const { value, done: readerDone } = await reader.read();
+        if (controller.signal.aborted) return;
         done = readerDone;
         if (value) {
           buffer += decoder.decode(value, { stream: true });
@@ -179,7 +184,7 @@ export const useChatStream = (username) => {
         }
       }
     } catch (error) {
-      if (error.name === 'AbortError') {
+      if (controller.signal.aborted || error.name === 'AbortError') {
         console.log('Stream aborted by user');
       } else {
         console.error('Chat error:', error);
@@ -190,8 +195,10 @@ export const useChatStream = (username) => {
         setMessages(prev => [...prev, { role: 'bot', content: errMsg, sources: [] }]);
       }
     } finally {
-      setIsLoading(false);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === controller) {
+        setIsLoading(false);
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -205,8 +212,9 @@ export const useChatStream = (username) => {
     toggleDetails,
     stopGenerating,
     clearChat: () => {
+      stopGenerating();
       setMessages([]);
-      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(getStorageKey(username));
     }
   };
 };
