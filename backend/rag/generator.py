@@ -30,7 +30,7 @@ def _ensure_client():
 
     from groq import Groq
 
-    _client = Groq(api_key=get_groq_api_key())
+    _client = Groq(api_key=get_groq_api_key(), timeout=30.0, max_retries=0)
 
 
 def generate(prompt: str) -> str:
@@ -52,7 +52,9 @@ def generate_stream(prompt: str, max_retries: int = 3) -> Generator[str, None, N
     """
     _ensure_client()
 
-    last_error = None
+    if max_retries < 1:
+        raise ValueError('max_retries must be positive')
+    emitted = False
     for attempt in range(max_retries):
         try:
             stream = _client.chat.completions.create(
@@ -63,22 +65,24 @@ def generate_stream(prompt: str, max_retries: int = 3) -> Generator[str, None, N
                 stream=True,
             )
             for chunk in stream:
+                if not chunk.choices:
+                    continue
                 delta = chunk.choices[0].delta
                 if delta.content:
+                    emitted = True
                     yield delta.content
             return  # Success
         except Exception as e:
-            last_error = e
-            error_str = str(e)
-            is_retryable = any(code in error_str for code in ["429", "503", "500", "rate_limit"])
+            status = getattr(e, 'status_code', None)
+            is_retryable = status in (429, 500, 502, 503, 504) or isinstance(e, (TimeoutError, ConnectionError))
 
-            if is_retryable and attempt < max_retries - 1:
+            if not emitted and is_retryable and attempt < max_retries - 1:
                 wait_time = (2 ** attempt) * 2
                 logger.warning(
                     f"[GENERATOR] Groq API error (attempt {attempt + 1}/{max_retries}): "
-                    f"{error_str[:120]}. Retrying in {wait_time}s..."
+                    f"{type(e).__name__}. Retrying in {wait_time}s..."
                 )
                 time.sleep(wait_time)
             else:
-                logger.error(f"[GENERATOR] Groq API error (final): {error_str[:200]}")
+                logger.warning("[GENERATOR] Stream failed: %s", type(e).__name__)
                 raise
