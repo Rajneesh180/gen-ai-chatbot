@@ -61,7 +61,7 @@ def get_groq_api_key() -> str:
                     key = line.split("=", 1)[1].strip().strip("\"'")
                     break
     if not key:
-        raise SystemExit(
+        raise RuntimeError(
             "GROQ_API_KEY not set. Add it to .env or export it."
         )
     return key
