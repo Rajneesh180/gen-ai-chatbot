@@ -1,0 +1,73 @@
+name: Sync Hugging Face Space
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitlab-knowledge-ai-space
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Update application files
+        env:
+          HF_TOKEN: ${{ secrets.HF_SPACE_WRITE_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          if [[ -z "$HF_TOKEN" ]]; then
+            echo "::notice::Space sync skipped. HF_SPACE_WRITE_TOKEN is required."
+            exit 0
+          fi
+
+          space="$RUNNER_TEMP/gitlab-knowledge-ai"
+          git clone --single-branch --branch main \
+            https://huggingface.co/spaces/rajneeshrehsaan/gitlab-knowledge-ai "$space"
+          paths=(.dockerignore .gitignore Dockerfile backend frontend requirements.txt)
+          git -C "$space" rm -qr --ignore-unmatch -- "${paths[@]}"
+          git archive HEAD -- "${paths[@]}" | tar -x -C "$space"
+          git -C "$space" add -- "${paths[@]}"
+          git -C "$space" diff --cached --quiet -- README.md .gitattributes data
+          if git -C "$space" diff --cached --quiet; then
+            exit 0
+          fi
+
+          git -C "$space" -c user.name='GitHub Actions' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Sync GitHub main at $(git rev-parse HEAD)"
+          latest="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [[ "$latest" != "$(git rev-parse HEAD)" ]]; then
+            echo "::notice::Space sync skipped because main advanced."
+            exit 0
+          fi
+
+          askpass="$(mktemp "$RUNNER_TEMP/hf-askpass.XXXXXX")"
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            Username*) printf '%s\n' rajneeshrehsaan ;;
+            Password*) printf '%s\n' "$HF_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 700 "$askpass"
+          GIT_ASKPASS="$askpass" git -C "$space" push origin HEAD:refs/heads/main
