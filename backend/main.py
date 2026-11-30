@@ -3,15 +3,16 @@ import sys
 import json
 import re
 import threading
-from typing import Optional
+from typing import Optional, Literal, Annotated
+from hmac import compare_digest
 from pathlib import Path
 from collections import deque
 from datetime import datetime
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
 import time
 import logging
 
@@ -34,7 +35,7 @@ _ALLOWED_ORIGINS = os.environ.get("CORS_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -55,11 +56,12 @@ class RateLimiter:
     def __init__(self, max_per_minute: int = 10, max_per_day: int = 1400):
         self.max_per_minute = max_per_minute
         self.max_per_day = max_per_day
+        self._lock = threading.Lock()
         self._minute_window: deque = deque()
         self._day_window: deque = deque()
 
     def _cleanup(self):
-        now = time.time()
+        now = time.monotonic()
         while self._minute_window and now - self._minute_window[0] > 60:
             self._minute_window.popleft()
         while self._day_window and now - self._day_window[0] > 86400:
@@ -69,26 +71,32 @@ class RateLimiter:
         """Returns None if allowed, or an error message if rate-limited."""
         self._cleanup()
         if len(self._minute_window) >= self.max_per_minute:
-            wait = int(61 - (time.time() - self._minute_window[0]))
+            wait = int(61 - (time.monotonic() - self._minute_window[0]))
             return f"Rate limit: Too many requests. Please wait ~{wait}s before trying again (max {self.max_per_minute} requests/min)."
         if len(self._day_window) >= self.max_per_day:
-            return f"Daily limit reached: You've used all {self.max_per_day} daily requests. The quota resets at midnight Pacific Time."
+            return f"Daily limit reached: You've used all {self.max_per_day} daily requests. The rolling 24-hour window will clear gradually."
         return None
 
-    def record(self):
-        now = time.time()
-        self._minute_window.append(now)
-        self._day_window.append(now)
+    def reserve(self) -> Optional[str]:
+        with self._lock:
+            error = self.check()
+            if error:
+                return error
+            now = time.monotonic()
+            self._minute_window.append(now)
+            self._day_window.append(now)
+            return None
 
     @property
     def usage(self) -> dict:
-        self._cleanup()
-        return {
-            "requests_this_minute": len(self._minute_window),
-            "requests_today": len(self._day_window),
-            "limit_per_minute": self.max_per_minute,
-            "limit_per_day": self.max_per_day,
-        }
+        with self._lock:
+            self._cleanup()
+            return {
+                "requests_this_minute": len(self._minute_window),
+                "requests_today": len(self._day_window),
+                "limit_per_minute": self.max_per_minute,
+                "limit_per_day": self.max_per_day,
+            }
 
 
 _rate_limiter = RateLimiter()
@@ -103,16 +111,26 @@ async def log_requests(request: Request, call_next):
     return response
 
 
+QueryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+HistoryText = Annotated[str, StringConstraints(max_length=12000)]
+
+
 class ChatRequest(BaseModel):
-    query: str
-    history: list = []
+    query: QueryText
+    history: list[tuple[HistoryText, HistoryText]] = Field(default_factory=list, max_length=4)
 
 
 class FeedbackRequest(BaseModel):
-    query: str
-    answer: str
-    rating: str  # "up" or "down"
-    comment: str = ""
+    query: str = Field(max_length=2000)
+    answer: str = Field(max_length=12000)
+    rating: Literal["up", "down"]
+    comment: str = Field(default="", max_length=1000)
+
+
+def require_admin(authorization: Optional[str] = Header(default=None)):
+    token = os.environ.get("ADMIN_TOKEN", "")
+    if not token or not authorization or not compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(status_code=403, detail="Admin access required")
 
 
 # ---------------------------------------------------------------------------
@@ -143,11 +161,15 @@ def _parse_llm_response(full_text: str) -> dict:
     if meta_match:
         try:
             meta = json.loads(meta_match.group(1).strip())
-            result["metadata"] = {
-                "confidence": meta.get("confidence", -1),
-                "answer_type": meta.get("answer_type", "unknown"),
-                "guardrail_note": meta.get("guardrail_note", ""),
-            }
+            if isinstance(meta, dict):
+                confidence = meta.get("confidence")
+                answer_type = meta.get("answer_type")
+                note = meta.get("guardrail_note")
+                result["metadata"] = {
+                    "confidence": confidence if type(confidence) is int and 0 <= confidence <= 100 else -1,
+                    "answer_type": answer_type if answer_type in ("factual", "inferential", "insufficient") else "unknown",
+                    "guardrail_note": note[:500] if isinstance(note, str) else "",
+                }
         except json.JSONDecodeError:
             logger.warning("[PARSER] Failed to parse metadata JSON")
 
@@ -157,7 +179,9 @@ def _parse_llm_response(full_text: str) -> dict:
     )
     if sug_match:
         try:
-            result["suggestions"] = json.loads(sug_match.group(1).strip())
+            suggestions = json.loads(sug_match.group(1).strip())
+            if isinstance(suggestions, list):
+                result["suggestions"] = [q.strip()[:200] for q in suggestions if isinstance(q, str) and q.strip()][:3]
         except json.JSONDecodeError:
             logger.warning("[PARSER] Failed to parse suggestions JSON")
 
@@ -167,6 +191,7 @@ def _parse_llm_response(full_text: str) -> dict:
     answer = re.sub(r"<<<META>>>.*?<<<END_META>>>", "", answer, flags=re.DOTALL)
     # Remove suggestions block
     answer = re.sub(r"<<<SUGGESTIONS>>>.*?<<<END_SUGGESTIONS>>>", "", answer, flags=re.DOTALL)
+    answer = re.sub(r"<<<(?:META|SUGGESTIONS)>>>.*$", "", answer, flags=re.DOTALL)
     result["answer"] = answer.strip()
 
     return result
@@ -211,16 +236,13 @@ async def feedback_endpoint(req: FeedbackRequest):
     try:
         entry = {
             "timestamp": datetime.utcnow().isoformat(),
-            "query": req.query,
-            "answer_preview": req.answer[:200] if req.answer else "",
             "rating": req.rating,
-            "comment": req.comment,
         }
         _DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(_FEEDBACK_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-        logger.info(f"[FEEDBACK] {req.rating} — query: {req.query[:60]}")
+        logger.info("[FEEDBACK] %s", req.rating)
         return {"status": "recorded"}
     except Exception as e:
         logger.error(f"[FEEDBACK] Error saving feedback: {e}")
@@ -228,10 +250,10 @@ async def feedback_endpoint(req: FeedbackRequest):
 
 
 @app.post("/api/chat")
-async def chat_endpoint(req: ChatRequest):
+def chat_endpoint(req: ChatRequest):
     try:
         # --- rate-limit guard ---
-        rate_msg = _rate_limiter.check()
+        rate_msg = _rate_limiter.reserve()
         if rate_msg:
             logger.warning(f"Rate limited: {_rate_limiter.usage}")
             def rate_limit_stream():
@@ -254,7 +276,6 @@ async def chat_endpoint(req: ChatRequest):
             with open(_QUERY_LOG_PATH, "a", encoding="utf-8") as f:
                 log_entry = {
                     "timestamp": datetime.utcnow().isoformat(),
-                    "query": req.query,
                     "num_sources": len(sources),
                     "top_source": sources[0]["title"] if sources else "",
                 }
@@ -284,7 +305,6 @@ async def chat_endpoint(req: ChatRequest):
             # ----------------------------------------------------------
 
             try:
-                _rate_limiter.record()
                 for chunk_text in generate_stream(prompt):
                     full_text += chunk_text
 
@@ -294,7 +314,7 @@ async def chat_endpoint(req: ChatRequest):
                 if "429" in error_msg or "ResourceExhausted" in error_msg or "quota" in error_msg.lower():
                     user_msg = "API Rate Limit Reached -- The LLM API free-tier quota has been exhausted. Please wait a few minutes and try again."
                 else:
-                    user_msg = f"Generation Error: {error_msg[:200]}"
+                    user_msg = "Generation failed. Please try again later."
                 yield f"data: {json.dumps({'type': 'content', 'text': user_msg})}\n\n"
                 yield 'data: {"type": "done"}\n\n'
                 return
@@ -317,7 +337,7 @@ async def chat_endpoint(req: ChatRequest):
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return JSONResponse(status_code=500, content={"detail": f"Server Error: {str(e)}"})
+        return JSONResponse(status_code=503, content={"detail": "Retrieval temporarily unavailable"})
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +379,7 @@ def admin_analytics():
     daily_volume = [{"date": k, "count": v} for k, v in sorted(day_counts.items())]
 
     # Recent queries
-    recent = queries[-20:][::-1]
+    recent = []  # Never expose another user's raw query.
 
     return {
         "total_queries": len(queries),
@@ -413,7 +433,7 @@ def _run_ingestion_pipeline(stages: list[str]):
         _ingest_status["last_run"] = datetime.utcnow().isoformat()
 
 
-@app.post("/api/admin/reingest")
+@app.post("/api/admin/reingest", dependencies=[Depends(require_admin)])
 def trigger_reingest(stages: str = "walk,chunk,embed,index"):
     """Trigger a re-ingestion pipeline run in the background.
 
@@ -437,7 +457,7 @@ def trigger_reingest(stages: str = "walk,chunk,embed,index"):
     return {"message": f"Ingestion started with stages: {requested}", "status": _ingest_status}
 
 
-@app.get("/api/admin/reingest/status")
+@app.get("/api/admin/reingest/status", dependencies=[Depends(require_admin)])
 def reingest_status():
     """Check the status of the re-ingestion pipeline."""
     return _ingest_status
@@ -466,18 +486,7 @@ def suggest(q: str = ""):
     if not prefix:
         return {"suggestions": []}
 
-    # Collect unique past queries
-    past_queries = set()
-    if _QUERY_LOG_PATH.exists():
-        try:
-            for line in _QUERY_LOG_PATH.read_text(encoding="utf-8").strip().split("\n"):
-                if line.strip():
-                    entry = json.loads(line)
-                    past_queries.add(entry.get("query", ""))
-        except Exception:
-            pass
-
-    candidates = list(past_queries) + _BUILTIN_SUGGESTIONS
+    candidates = _BUILTIN_SUGGESTIONS
     seen = set()
     matches = []
     for c in candidates:
@@ -506,7 +515,9 @@ if _FRONTEND_DIR.exists():
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
         # If a specific static file exists, serve it
-        file_path = _FRONTEND_DIR / full_path
+        file_path = (_FRONTEND_DIR / full_path).resolve()
+        if full_path.startswith('api/') or not file_path.is_relative_to(_FRONTEND_DIR.resolve()):
+            raise HTTPException(status_code=404)
         if full_path and file_path.exists() and file_path.is_file():
             return FileResponse(str(file_path))
         # Otherwise serve index.html (SPA routing) — no-cache to prevent stale builds
