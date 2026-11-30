@@ -21,7 +21,6 @@ const TOPIC_STARTERS = [
 
 function App() {
   const [username, setUsername] = useState(() => localStorage.getItem(USER_KEY) || '');
-  const [showAdmin, setShowAdmin] = useState(false);
 
   const handleLogin = (name) => {
     localStorage.setItem(USER_KEY, name);
@@ -33,6 +32,12 @@ function App() {
     setUsername('');
   };
 
+  if (!username) return <LoginScreen onLogin={handleLogin} />;
+  return <ChatSession key={username} username={username} onLogout={handleLogout} />;
+}
+
+function ChatSession({ username, onLogout }) {
+  const [showAdmin, setShowAdmin] = useState(false);
   const {
     messages,
     input,
@@ -84,10 +89,6 @@ function App() {
     URL.revokeObjectURL(url);
   };
 
-  if (!username) {
-    return <LoginScreen onLogin={handleLogin} />;
-  }
-
   if (showAdmin) {
     return (
       <div className="app-container">
@@ -101,7 +102,7 @@ function App() {
   return (
     <div className="app-container">
       <div className="glass-panel main-glass">
-        <Header onExport={handleExport} onClear={clearChat} hasMessages={messages.length > 0} username={username} onLogout={handleLogout} onAdmin={() => setShowAdmin(true)} />
+        <Header onExport={handleExport} onClear={clearChat} hasMessages={messages.length > 0} username={username} onLogout={onLogout} onAdmin={() => setShowAdmin(true)} />
 
         <div className="chat-container">
           {messages.length === 0 && (
